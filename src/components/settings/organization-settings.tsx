@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 
@@ -414,6 +415,25 @@ export function OrganizationSettings({
         ) : null}
 
         <SignerDataPanel />
+
+        <div className="space-y-3 border-t border-(--border) pt-8">
+          <div className="space-y-2">
+            <h3 className="text-lg font-extrabold tracking-[-0.02em] text-(--fg)">
+              API keys
+            </h3>
+            <p className="max-w-2xl text-sm leading-6 text-(--secondary)">
+              Another system can create and send signing requests with an API
+              key. The key is shown once, when it is generated, and only
+              administrators can create or revoke one.
+            </p>
+          </div>
+          <Link
+            className="btn-quiet inline-flex min-h-11 w-fit items-center px-4"
+            href="/settings/api-keys"
+          >
+            Manage API keys
+          </Link>
+        </div>
       </div>
     </section>
   );

@@ -8,6 +8,36 @@ release says when it does.
 
 ## [Unreleased]
 
+A public API, and a Settings screen where an administrator creates the keys
+for it. This changes the database: see the end of this entry.
+
+### Public API
+
+- Key-protected endpoints for creating and sending a signing request,
+  reading it back, downloading the signed PDF and the audit certificate,
+  voiding it, and registering a webhook. The webhook is signed and retried.
+- Settings → API keys, for administrators only. A new key takes an optional
+  label and is shown once, with a copy button. The list shows the label, the
+  prefix and last four characters, when it was created and when it was last
+  used. Revoking a key, after a confirmation, stops it on the next request.
+- Creating and revoking a key is written to the install's audit trail. The
+  key itself is not: only its SHA-256 hash is stored.
+
+On Vercel the production build applies the migrations below. On other hosts,
+run `npm run db:migrate` as on every deploy. Preview builds skip them unless
+`MIGRATE_ON_PREVIEW=1`, because a preview shares the production database.
+
+- `20261119090000_public_api.sql` creates `api_keys`, `api_envelopes`,
+  `webhook_endpoints` and `webhook_deliveries`.
+- `20261205180000_api_key_last4.sql` adds `api_keys.key_last4`. It runs after
+  the migration above. A key created before that column existed is shown as
+  `----`.
+
+Both migrations only add tables and one column. They do not change existing
+accounts, envelopes or signing rows. Until they have run, the API key screen
+says so instead of failing closed over the rest of the site, and a signing
+webhook that cannot be queued is logged and does not undo the signature.
+
 ## [0.4.0] - 2026-11-17
 
 A name field, and fixes for nine reported bugs. This release changes the

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 
-import { after } from "next/server";
+// Node's test runner resolves this file by its name. Next does too.
+import { after } from "next/server.js";
 
 import { getDb } from "../db/connection.ts";
 import { assertSafeWebhookUrl, WebhookUrlError } from "./webhook-url.ts";
@@ -8,9 +9,7 @@ import { assertSafeWebhookUrl, WebhookUrlError } from "./webhook-url.ts";
 export { assertSafeWebhookUrl, WebhookUrlError };
 
 export type WebhookEvent =
-  | "envelope.completed"
-  | "envelope.declined"
-  | "envelope.voided";
+  "envelope.completed" | "envelope.declined" | "envelope.voided";
 
 export const WEBHOOK_EVENTS: readonly WebhookEvent[] = [
   "envelope.completed",
@@ -208,8 +207,9 @@ async function attemptDelivery(deliveryId: string): Promise<void> {
 
   const giveUp = attempts >= MAX_ATTEMPTS;
   const delay =
-    RETRY_DELAYS_SECONDS[Math.min(attempts - 1, RETRY_DELAYS_SECONDS.length - 1)] ??
-    60;
+    RETRY_DELAYS_SECONDS[
+      Math.min(attempts - 1, RETRY_DELAYS_SECONDS.length - 1)
+    ] ?? 60;
 
   await db.query(
     `UPDATE webhook_deliveries
