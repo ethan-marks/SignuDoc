@@ -20,6 +20,8 @@ import { canonicalJson } from "../utils/canonical-json.ts";
 export const systemAuditEventTypes = [
   "account_closure_requested",
   "account_deleted",
+  "api_key_created",
+  "api_key_revoked",
   "settings_changed",
   "part11_mode_changed",
   "role_changed",

@@ -180,6 +180,38 @@ test("a new install is set up, a sender sends a PDF and a recipient signs it", a
     ).toBeVisible();
     await expect.poll(() => readAccentColor(adminPage)).toBe(BRAND_COLOR);
 
+    await adminPage.getByRole("link", { name: "Manage API keys" }).click();
+    await expect(adminPage).toHaveURL(/\/settings\/api-keys$/);
+    await expect(
+      adminPage.getByRole("heading", { name: "API keys" }),
+    ).toBeVisible();
+    await adminPage.getByLabel("Label").fill("Contracts");
+    await adminPage.getByRole("button", { name: "Generate API key" }).click();
+    const secretField = adminPage.getByLabel("New API key");
+    await expect(secretField).toBeVisible();
+    await expect(
+      adminPage.getByText("Copy this key now. It will not be shown again."),
+    ).toBeVisible();
+    const apiKey = await secretField.inputValue();
+    expect(apiKey.startsWith("sud_")).toBe(true);
+    await expect(adminPage.getByText("Contracts")).toBeVisible();
+
+    const authed = await adminContext.request.get("/api/v1/webhooks", {
+      headers: { authorization: `Bearer ${apiKey}` },
+    });
+
+    expect(authed.status()).toBe(200);
+
+    await adminPage.getByRole("button", { name: "Revoke Contracts" }).click();
+    await adminPage.getByRole("button", { name: "Revoke key" }).click();
+    await expect(adminPage.getByText("Revoked", { exact: true })).toBeVisible();
+
+    const revoked = await adminContext.request.get("/api/v1/webhooks", {
+      headers: { authorization: `Bearer ${apiKey}` },
+    });
+
+    expect(revoked.status()).toBe(401);
+
     // Setup can only happen once.
     await adminPage.goto("/setup");
     await expect(adminPage).not.toHaveURL(/\/setup/);
@@ -305,6 +337,14 @@ test("a new install is set up, a sender sends a PDF and a recipient signs it", a
       page.getByRole("heading", { name: "Organization" }),
     ).toHaveCount(0);
     expect((await page.request.get("/api/admin/email")).status()).toBe(403);
+    expect((await page.request.get("/api/admin/api-keys")).status()).toBe(403);
+    expect(
+      (
+        await page.request.post("/api/admin/api-keys", {
+          data: { name: "Should fail" },
+        })
+      ).status(),
+    ).toBe(403);
     expect(
       (
         await page.request.put("/api/admin/settings", {
@@ -312,6 +352,14 @@ test("a new install is set up, a sender sends a PDF and a recipient signs it", a
         })
       ).status(),
     ).toBe(403);
+    await expect(
+      page.getByRole("link", { name: "Manage API keys" }),
+    ).toHaveCount(0);
+    await page.goto("/settings/api-keys");
+    await expect(page).toHaveURL(/\/settings$/);
+    await expect(page.getByRole("heading", { name: "API keys" })).toHaveCount(
+      0,
+    );
 
     // Signed in, the login page has nothing to offer and sends them on.
     await page.goto("/login");
