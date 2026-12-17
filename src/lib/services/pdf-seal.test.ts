@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -16,6 +16,7 @@ import {
   createSelfSignedSealIdentity,
   saveSealedPdf,
   SEAL_TEST_OIDS,
+  sealCertificateProblem,
   sealIdentityFromPkcs12,
   type SealIdentity,
 } from "./pdf-seal.ts";
@@ -299,6 +300,117 @@ test("a timestamp token for some other request is refused", async () => {
       /does not answer this request/,
     );
   });
+});
+
+function identityNamed(
+  commonName: string,
+  organization?: string,
+): ReturnType<typeof createSelfSignedSealIdentity> {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
+    publicKeyEncoding: { format: "pem", type: "spki" },
+  });
+
+  return createSelfSignedSealIdentity({
+    commonName,
+    organization,
+    privateKeyPem: privateKey,
+    publicKeyPem: publicKey,
+  });
+}
+
+function directoryValue(field: forge.pki.CertificateField): string {
+  if (typeof field.value !== "string") {
+    throw new Error("Expected a text subject attribute.");
+  }
+
+  assert.equal(field.valueTagClass, forge.asn1.Type.UTF8);
+
+  return forge.util.decodeUtf8(field.value);
+}
+
+function subjectOf(pem: string): {
+  commonName: string;
+  organization: string | null;
+} {
+  const certificate = forge.pki.certificateFromPem(pem);
+  const commonName = certificate.subject.getField("CN") as
+    forge.pki.CertificateField | undefined;
+  const organization = certificate.subject.getField("O") as
+    forge.pki.CertificateField | undefined;
+
+  assert.ok(commonName);
+
+  return {
+    commonName: directoryValue(commonName),
+    organization: organization ? directoryValue(organization) : null,
+  };
+}
+
+test("a seal whose name contains ™ and other non-ASCII characters is valid DER", async () => {
+  const organization = "Unlocked Business Intelligence™ Café 日本";
+  const commonName = `${organization} document seal`;
+  const identity = identityNamed(commonName, organization);
+  const subject = subjectOf(identity.certificatePem);
+
+  assert.equal(sealCertificateProblem(identity.certificatePem), null);
+  assert.equal(subject.commonName, commonName);
+  assert.equal(subject.organization, organization);
+  assert.equal(
+    forge.util.encodeUtf8(subject.organization!),
+    (
+      forge.pki
+        .certificateFromPem(identity.certificatePem)
+        .subject.getField("O") as forge.pki.CertificateField
+    ).value,
+  );
+  assert.match(
+    new X509Certificate(identity.certificatePem).subject,
+    /Unlocked Business Intelligence™ Café 日本/,
+  );
+
+  const cms = await buildCadesSignature(new Uint8Array([1, 2, 3, 4]), identity);
+
+  forge.asn1.fromDer(Buffer.from(cms).toString("binary"));
+
+  const sealed = await saveSealedPdf(await makePdf(), identity, {
+    name: organization,
+    reason: "Signed with Unlocked Business Intelligence™",
+  });
+
+  verifyByteRange(sealed);
+});
+
+test("an over-long organization name is cut on a UTF-8 boundary", () => {
+  const trademark = "™".repeat(30);
+  const atBoundary = `${"A".repeat(61)}™BBB`;
+  const emoji = `${"A".repeat(62)}${"🔒".repeat(5)}`;
+  const cases = [
+    { organization: trademark, expected: "™".repeat(21) },
+    { organization: atBoundary, expected: `${"A".repeat(61)}™` },
+    { organization: emoji, expected: "A".repeat(62) },
+  ];
+
+  for (const { organization, expected } of cases) {
+    const commonName = `${organization} document seal`;
+    const identity = identityNamed(commonName, organization);
+    const subject = subjectOf(identity.certificatePem);
+
+    assert.equal(sealCertificateProblem(identity.certificatePem), null);
+    assert.equal(subject.organization, expected);
+    assert.ok(organization.startsWith(subject.organization));
+    assert.ok(Buffer.byteLength(subject.organization, "utf8") <= 64);
+    assert.ok(commonName.startsWith(subject.commonName));
+    assert.ok(Buffer.byteLength(subject.commonName, "utf8") <= 64);
+    assert.equal(
+      Buffer.byteLength(subject.organization, "utf8"),
+      forge.util.encodeUtf8(subject.organization).length,
+    );
+    assert.doesNotThrow(() =>
+      forge.asn1.fromDer(forge.pem.decode(identity.certificatePem)[0]!.body),
+    );
+  }
 });
 
 test("a PKCS#12 bundle from a certificate authority can be used", () => {
