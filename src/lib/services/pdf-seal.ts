@@ -34,6 +34,9 @@ const OID = {
 // Room for the CMS structure, a certificate chain and a timestamp token.
 const SIGNATURE_PLACEHOLDER_BYTES = 24_576;
 const TIMESTAMP_TIMEOUT_MS = 10_000;
+// X.520 ub-common-name and ub-organization-name. Counted in UTF-8 bytes so a
+// character such as U+2122 (™) is never cut in half.
+const DIRECTORY_STRING_MAX_BYTES = 64;
 
 export type SealIdentity = {
   /** The signing certificate first, then any chain above it, as PEM. */
@@ -418,6 +421,131 @@ export async function saveSealedPdf(
 export type GeneratedSealIdentity = SealIdentity & { certificatePem: string };
 
 /**
+ * Shortens a directory string to the X.520 limit without splitting a UTF-8
+ * character. `forge.util.encodeUtf8` is what node-forge writes for a
+ * UTF8String, so the limit is that encoding's byte length.
+ */
+function truncateDirectoryString(value: string): string {
+  if (forge.util.encodeUtf8(value).length <= DIRECTORY_STRING_MAX_BYTES) {
+    return value;
+  }
+
+  let bytes = 0;
+  let end = 0;
+
+  for (const character of value) {
+    const size = forge.util.encodeUtf8(character).length;
+
+    if (bytes + size > DIRECTORY_STRING_MAX_BYTES) {
+      break;
+    }
+
+    bytes += size;
+    end += character.length;
+  }
+
+  return value.slice(0, end);
+}
+
+/**
+ * A subject attribute node-forge can turn into valid DER.
+ *
+ * node-forge 1.4.3 copies a subject value into the certificate as raw
+ * JavaScript characters unless the attribute is a UTF8String. A code point
+ * above U+00FF (™ is U+2122) then makes the DER length longer than the bytes
+ * that survive PEM encoding, and `asn1.fromDer` throws "Too few bytes to
+ * read ASN.1 value". Setting `valueTagClass` to UTF8 makes `_dnToAsn1` run
+ * `forge.util.encodeUtf8` on the value. The value stays a JavaScript string:
+ * encoding it here as well would encode twice and the name would be wrong.
+ */
+function directoryNameAttribute(
+  name: "commonName" | "organizationName",
+  value: string,
+): forge.pki.CertificateField {
+  return {
+    name,
+    value: truncateDirectoryString(value),
+    valueTagClass: forge.asn1.Type.UTF8 as unknown as forge.asn1.Class,
+  };
+}
+
+/** The certificate DER, read the same way `buildCadesSignature` reads it. */
+function certificateFromSealPem(certificatePem: string): forge.pki.Certificate {
+  const body = forge.pem.decode(certificatePem)[0]?.body;
+
+  if (!body) {
+    throw new Error("The certificate PEM has no body.");
+  }
+
+  return forge.pki.certificateFromAsn1(forge.asn1.fromDer(body));
+}
+
+/**
+ * Why this PEM cannot be used to seal, or null when its DER parses.
+ * `buildCadesSignature` fails on anything that does not come back from
+ * `forge.asn1.fromDer`.
+ */
+export function sealCertificateProblem(certificatePem: string): string | null {
+  try {
+    certificateFromSealPem(certificatePem);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function directoryStringText(field: forge.pki.CertificateField): string {
+  if (typeof field.value !== "string") {
+    throw new Error("A certificate subject attribute has no text value.");
+  }
+
+  return field.valueTagClass ===
+    (forge.asn1.Type.UTF8 as unknown as forge.asn1.Class)
+    ? forge.util.decodeUtf8(field.value)
+    : field.value;
+}
+
+/**
+ * Refuses a certificate that will not parse, or whose subject is not the
+ * name that was asked for. Either one must never be stored as the seal key.
+ */
+function assertGeneratedCertificate(
+  certificatePem: string,
+  expected: { commonName: string; organization: string | null },
+): void {
+  let certificate: forge.pki.Certificate;
+
+  try {
+    certificate = certificateFromSealPem(certificatePem);
+  } catch (error) {
+    throw new PdfSealError(
+      "The seal certificate is not valid DER and cannot be stored.",
+      { cause: error },
+    );
+  }
+
+  const commonNameField = certificate.subject.getField("CN") as
+    forge.pki.CertificateField | undefined;
+  const organizationField = certificate.subject.getField("O") as
+    forge.pki.CertificateField | undefined;
+
+  if (!commonNameField) {
+    throw new PdfSealError("The seal certificate is missing a common name.");
+  }
+
+  const organization = organizationField
+    ? directoryStringText(organizationField)
+    : null;
+
+  if (
+    directoryStringText(commonNameField) !== expected.commonName ||
+    organization !== expected.organization
+  ) {
+    throw new PdfSealError("The seal certificate subject did not round-trip.");
+  }
+}
+
+/**
  * A certificate made and signed by the install itself. It proves only that
  * the holder of this key sealed the file, which is what tamper evidence needs.
  */
@@ -449,9 +577,9 @@ export function createSelfSignedSealIdentity({
   certificate.validity.notAfter = notAfter;
 
   const subject = [
-    { name: "commonName", value: commonName.slice(0, 64) },
+    directoryNameAttribute("commonName", commonName),
     ...(organization
-      ? [{ name: "organizationName", value: organization.slice(0, 64) }]
+      ? [directoryNameAttribute("organizationName", organization)]
       : []),
   ];
 
@@ -473,6 +601,17 @@ export function createSelfSignedSealIdentity({
   );
 
   const certificatePem = forge.pki.certificateToPem(certificate);
+  const commonNameField = subject[0]!;
+  const organizationField = subject[1];
+
+  assertGeneratedCertificate(certificatePem, {
+    commonName:
+      typeof commonNameField.value === "string" ? commonNameField.value : "",
+    organization:
+      organizationField && typeof organizationField.value === "string"
+        ? organizationField.value
+        : null,
+  });
 
   return {
     certificateChainPem: [certificatePem],

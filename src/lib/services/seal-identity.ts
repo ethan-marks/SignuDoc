@@ -29,6 +29,7 @@ import {
   createSelfSignedSealIdentity,
   requestDocumentTimestamp,
   saveSealedPdf,
+  sealCertificateProblem,
   sealIdentityFromPkcs12,
   type SealIdentity,
   type SealOptions,
@@ -171,18 +172,30 @@ async function identityFromDatabase(
       const privateKeyPem = decryptPrivateKey(row.encryptedPrivateKey, key);
 
       if (privateKeyPem) {
-        return {
-          identity: {
-            certificateChainPem: [row.certificatePem],
-            privateKeyPem,
-          },
-          source: `database:${row.id}`,
-        };
-      }
+        // The same read buildCadesSignature does. A certificate written with
+        // a non-ASCII subject and no UTF-8 tag fails here. Returning it would
+        // cache the broken identity and every later seal would fail.
+        const problem = sealCertificateProblem(row.certificatePem);
 
-      console.warn(
-        "[seal] The stored seal key cannot be read with the current auth secret; making a new one.",
-      );
+        if (!problem) {
+          return {
+            identity: {
+              certificateChainPem: [row.certificatePem],
+              privateKeyPem,
+            },
+            source: `database:${row.id}`,
+          };
+        }
+
+        console.warn(
+          "[seal] The stored seal certificate is corrupted and cannot be parsed; retiring it and making a new one.",
+          { error: problem, sealKeyId: row.id },
+        );
+      } else {
+        console.warn(
+          "[seal] The stored seal key cannot be read with the current auth secret; making a new one.",
+        );
+      }
     }
 
     const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -199,6 +212,11 @@ async function identityFromDatabase(
     const now = Math.floor(Date.now() / 1000);
     const id = randomUUID();
 
+    // retired_at is unix seconds. idx_seal_keys_single_active allows only one
+    // row with retired_at null, so the corrupted (or unreadable) active row
+    // is retired before the replacement is inserted. Both statements run in
+    // this transaction, and the advisory lock above keeps another instance
+    // from inserting between them.
     await tx.query(
       `UPDATE seal_keys SET retired_at = $1 WHERE retired_at IS NULL`,
       [now],
