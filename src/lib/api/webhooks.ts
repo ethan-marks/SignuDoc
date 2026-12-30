@@ -36,8 +36,15 @@ export async function createWebhookEndpoint(
   const id = randomUUID();
   const secret = `whsec_${randomBytes(24).toString("base64url")}`;
   const result = await getDb().query<{ createdAt: number }>(
-    `INSERT INTO webhook_endpoints (id, user_id, url, secret)
-     VALUES ($1, $2, $3, $4) RETURNING created_at AS "createdAt"`,
+    `INSERT INTO webhook_endpoints (
+       id, user_id, url, secret, active, legacy, enabled, events,
+       description, created_by, created_at, updated_at
+     )
+     VALUES (
+       $1, $2, $3, $4, true, true, true,
+       array['envelope.completed', 'envelope.declined', 'envelope.voided']::text[],
+       '', $2, extract(epoch from now())::bigint, extract(epoch from now())::bigint
+     ) RETURNING created_at AS "createdAt"`,
     [id, userId, url, secret],
   );
 
@@ -55,7 +62,7 @@ export async function listWebhookEndpoints(
 ): Promise<WebhookEndpointRecord[]> {
   const result = await getDb().query<WebhookEndpointRecord>(
     `SELECT id, url, active, created_at AS "createdAt"
-     FROM webhook_endpoints WHERE user_id = $1 ORDER BY created_at DESC`,
+     FROM webhook_endpoints WHERE user_id = $1 AND legacy ORDER BY created_at DESC`,
     [userId],
   );
 
@@ -67,7 +74,7 @@ export async function deleteWebhookEndpoint(
   endpointId: string,
 ): Promise<boolean> {
   const result = await getDb().query(
-    `DELETE FROM webhook_endpoints WHERE id = $1 AND user_id = $2`,
+    `DELETE FROM webhook_endpoints WHERE id = $1 AND user_id = $2 AND legacy`,
     [endpointId, userId],
   );
 
@@ -158,7 +165,10 @@ async function attemptDelivery(deliveryId: string): Promise<void> {
     return;
   }
 
-  const body = JSON.stringify(delivery.payload);
+  const body =
+    typeof delivery.payload === "string"
+      ? delivery.payload
+      : JSON.stringify(delivery.payload);
   const timestamp = Math.floor(Date.now() / 1000);
   const attempts = delivery.attempts + 1;
   let statusCode: number | null = null;
@@ -240,7 +250,7 @@ async function emitNow(envelopeId: string, event: WebhookEvent): Promise<void> {
   }
 
   const endpoints = await db.query<{ id: string }>(
-    `SELECT id FROM webhook_endpoints WHERE user_id = $1 AND active`,
+    `SELECT id FROM webhook_endpoints WHERE user_id = $1 AND active AND legacy`,
     [userId],
   );
 
@@ -261,8 +271,8 @@ async function emitNow(envelopeId: string, event: WebhookEvent): Promise<void> {
 
     await db.query(
       `INSERT INTO webhook_deliveries
-         (id, endpoint_id, envelope_id, event, payload, next_attempt_at)
-       VALUES ($1, $2, $3, $4, $5, extract(epoch from now())::bigint)`,
+         (id, endpoint_id, envelope_id, event, event_type, payload, next_attempt_at, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $4, $5, extract(epoch from now())::bigint, extract(epoch from now())::bigint, extract(epoch from now())::bigint)`,
       [id, endpoint.id, envelopeId, event, JSON.stringify(payload)],
     );
     ids.push(id);
@@ -294,10 +304,12 @@ export function emitEnvelopeEvent(
 
 export async function retryDueDeliveries(): Promise<{ retried: number }> {
   const due = await getDb().query<{ id: string }>(
-    `SELECT id FROM webhook_deliveries
-     WHERE status = 'pending'
-       AND next_attempt_at <= extract(epoch from now())::bigint
-     ORDER BY next_attempt_at LIMIT 50`,
+    `SELECT d.id FROM webhook_deliveries d
+     JOIN webhook_endpoints e ON e.id = d.endpoint_id
+     WHERE d.status = 'pending'
+       AND e.legacy
+       AND d.next_attempt_at <= extract(epoch from now())::bigint
+     ORDER BY d.next_attempt_at LIMIT 50`,
   );
 
   for (const row of due.rows) {

@@ -2,10 +2,10 @@ import {
   apiError,
   handleApiError,
   requireApiPrincipal,
-} from "@/lib/api/route";
+} from "@/lib/api/legacy-route";
 import { createDownloadResponse } from "@/lib/download-response";
 import { getSenderEnvelopeDownload } from "@/lib/downloads";
-import { getApiEnvelopeView } from "@/lib/api/envelope-view";
+import { getApiEnvelopeView } from "@/lib/api/legacy-envelope-view";
 
 type Context = { params: Promise<{ id: string }> };
 

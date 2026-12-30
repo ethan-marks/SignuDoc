@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 
-import { ApiKeysPanel } from "@/components/settings/api-keys-panel";
+import { ApiKeysPanel } from "@/components/settings/fork-api-keys-panel";
 import { listApiKeys, type ApiKeyRecord } from "@/lib/api/keys";
 import { isAdminUser } from "@/lib/auth/admin";
 import { getAuthSession } from "@/lib/auth/server";

@@ -5,7 +5,7 @@ import {
   apiJson,
   handleApiError,
   requireApiPrincipal,
-} from "@/lib/api/route";
+} from "@/lib/api/legacy-route";
 import {
   createWebhookEndpoint,
   deleteWebhookEndpoint,

@@ -128,8 +128,10 @@ export async function createApiKey(
   const material = generateApiKeyMaterial();
   const id = randomUUID();
   const result = await database.query<{ createdAt: number }>(
-    `INSERT INTO api_keys (id, user_id, name, key_prefix, key_last4, key_hash)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO api_keys (
+       id, user_id, name, key_prefix, prefix, key_last4, key_hash, scope, created_at
+     )
+     VALUES ($1, $2, $3, $4, $4, $5, $6, 'write', extract(epoch from now())::bigint)
      RETURNING created_at AS "createdAt"`,
     [id, userId, name, material.keyPrefix, material.keyLast4, material.keyHash],
   );

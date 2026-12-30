@@ -14,6 +14,16 @@ create table if not exists public.api_keys (
   revoked_at bigint
 );
 
+-- A fresh install already has api_keys from SignuDoc's own migration, with
+-- `prefix` rather than `key_prefix`. Add the columns this fork's API reads
+-- before indexing them. Production already applied the original file.
+alter table public.api_keys
+  add column if not exists key_prefix text;
+
+update public.api_keys
+  set key_prefix = prefix
+  where key_prefix is null and prefix is not null;
+
 create index if not exists api_keys_user_idx on public.api_keys (user_id);
 
 create table if not exists public.api_envelopes (
@@ -38,6 +48,11 @@ create table if not exists public.webhook_endpoints (
   created_at bigint not null default (extract(epoch from now())::bigint)
 );
 
+alter table public.webhook_endpoints
+  add column if not exists user_id text,
+  add column if not exists secret text,
+  add column if not exists active boolean;
+
 create index if not exists webhook_endpoints_user_idx
   on public.webhook_endpoints (user_id);
 
@@ -57,6 +72,9 @@ create table if not exists public.webhook_deliveries (
   created_at bigint not null default (extract(epoch from now())::bigint),
   delivered_at bigint
 );
+
+alter table public.webhook_deliveries
+  add column if not exists event text;
 
 create index if not exists webhook_deliveries_due_idx
   on public.webhook_deliveries (next_attempt_at)

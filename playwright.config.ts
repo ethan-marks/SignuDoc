@@ -34,11 +34,23 @@ export default defineConfig({
   globalSetup: "./e2e/global-setup.ts",
   projects: [
     {
+      name: "setup",
+      testMatch: "**/admin.setup.ts",
+    },
+    {
       name: "chromium",
+      dependencies: ["setup"],
       use: {
         ...devices["Desktop Chrome"],
         viewport: { height: 900, width: 1440 },
       },
+    },
+    {
+      name: "mobile-webkit",
+      dependencies: ["setup"],
+      testMatch: "**/small-field-text.spec.ts",
+      grep: /mobile signing/,
+      use: { ...devices["iPhone 13"] },
     },
   ],
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
@@ -74,6 +86,10 @@ export default defineConfig({
         // a real Vercel Blob store, direct browser upload included.
         STORAGE_DRIVER: process.env.E2E_STORAGE_DRIVER ?? "local",
         STORAGE_LOCAL_DIR: path.join(e2eDataDir, "storage"),
+        // The page that frames embedded signing in the test is plain http.
+        EMBED_ALLOW_HTTP_ORIGINS: "1",
+        // The webhook receiver in the test listens on 127.0.0.1.
+        WEBHOOK_ALLOW_PRIVATE_URLS: "1",
       },
       reuseExistingServer: false,
       timeout: 300_000,

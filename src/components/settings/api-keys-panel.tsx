@@ -1,178 +1,162 @@
 "use client";
 
-import Link from "next/link";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 
-import { FieldShell, ShellButton } from "@/components/shared/form-shell";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import type { ApiKeySummary } from "@/lib/api-keys";
 
-// API keys, for an administrator. The full key is shown once, here, after
-// it is generated. The server stores a hash and the prefix and last four
-// characters, which is all the list below can show.
+// API keys for the public API (/api/v1). Administrators only. A new key is
+// shown once, right after it is made, and never again.
 
 const GENERIC_ERROR_MESSAGE = "Something went wrong. Please try again.";
-const LABEL_MAX_LENGTH = 80;
+const API_DOCS_URL =
+  "https://github.com/NYLLON-SOFTWARE/SignuDoc/blob/main/docs/api.md";
 
-type ApiKeyRow = {
-  createdAt: number;
-  id: string;
-  keyLast4: string;
-  keyPrefix: string;
-  lastUsedAt: number | null;
-  name: string;
-  ownerEmail: string;
-  ownerName: string;
-  revokedAt: number | null;
-};
+const dateFormatter = new Intl.DateTimeFormat("en-US", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
 
-type CreatedKey = {
-  createdAt: number;
-  id: string;
-  key: string;
-  keyLast4: string;
-  keyPrefix: string;
-  name: string;
-};
-
-type ApiKeysPanelProps = {
-  initialKeys: ApiKeyRow[] | null;
-  loadError?: string | null;
-};
-
-function keyHint(keyPrefix: string, keyLast4: string): string {
-  return `${keyPrefix}…${keyLast4}`;
+function formatDate(seconds: number | null) {
+  return seconds === null
+    ? null
+    : dateFormatter.format(new Date(seconds * 1000));
 }
 
-function formatWhen(seconds: number): string {
-  return new Date(seconds * 1000)
-    .toISOString()
-    .replace("T", " ")
-    .replace(/\.\d{3}Z$/, " UTC");
-}
-
-export function ApiKeysPanel({
-  initialKeys,
-  loadError = null,
-}: ApiKeysPanelProps) {
-  const [keys, setKeys] = useState<ApiKeyRow[] | null>(initialKeys);
-  const [label, setLabel] = useState("");
-  const [labelError, setLabelError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(loadError);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [revealed, setRevealed] = useState<CreatedKey | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [pendingRevoke, setPendingRevoke] = useState<ApiKeyRow | null>(null);
-  const [isRevoking, setIsRevoking] = useState(false);
-  const secretInput = useRef<HTMLInputElement>(null);
-
-  async function reloadKeys(): Promise<boolean> {
-    const response = await fetch("/api/admin/api-keys");
-    const payload = (await response.json().catch(() => null)) as {
-      error?: string;
-      keys?: ApiKeyRow[];
-    } | null;
-
-    if (!response.ok || !payload?.keys) {
-      setError(payload?.error ?? GENERIC_ERROR_MESSAGE);
-      return false;
-    }
-
-    setKeys(payload.keys);
-    setError(null);
-    return true;
+// The same checks the server makes when a key is used, so that a key the
+// API turns away never shows as active. Only a key that could still be
+// used, or one stopped only by its owner's closing account, can be revoked.
+function keyState(key: ApiKeySummary, now: number) {
+  if (key.revokedAt !== null) {
+    return { label: "Revoked", revocable: false, tone: "pill-neutral" };
   }
 
-  async function handleGenerate(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  if (key.expiresAt !== null && key.expiresAt <= now) {
+    return { label: "Expired", revocable: false, tone: "pill-warning" };
+  }
 
-    if (isGenerating) {
+  if (key.ownerClosing) {
+    return { label: "Stopped", revocable: true, tone: "pill-warning" };
+  }
+
+  return { label: "Active", revocable: true, tone: "pill-success" };
+}
+
+export function ApiKeysPanel() {
+  const [keys, setKeys] = useState<ApiKeySummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Why the list did not load, kept apart from the errors of a change so
+  // that making or revoking a key does not hide it, with a way to retry.
+  const [listError, setListError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [scope, setScope] = useState<"read" | "write">("write");
+  const [expiry, setExpiry] = useState("365");
+  const [isCreating, setIsCreating] = useState(false);
+  const [newKey, setNewKey] = useState<{ key: string; name: string } | null>(
+    null,
+  );
+  const [copied, setCopied] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+  // When the list was last read, for telling which keys have expired.
+  const [now, setNow] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const response = await fetch("/api/admin/api-keys", {
+          cache: "no-store",
+        });
+        const payload = (await response.json().catch(() => null)) as {
+          error?: string;
+          keys?: ApiKeySummary[];
+        } | null;
+
+        if (cancelled) {
+          return;
+        }
+
+        if (!response.ok || !payload?.keys) {
+          setListError(payload?.error ?? GENERIC_ERROR_MESSAGE);
+          return;
+        }
+
+        setNow(Math.floor(Date.now() / 1000));
+        setKeys(payload.keys);
+        setListError(null);
+      } catch {
+        if (!cancelled) {
+          setListError(GENERIC_ERROR_MESSAGE);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [revision]);
+
+  async function createKey() {
+    // A key on screen stays until Done, so its one-time secret is never lost
+    // to a second key that then fails to be made.
+    if (newKey) {
       return;
     }
 
-    const trimmed = label.trim();
-
-    if (trimmed.length > LABEL_MAX_LENGTH) {
-      setLabelError(
-        `Use a label of ${String(LABEL_MAX_LENGTH)} characters or fewer.`,
-      );
-      return;
-    }
-
-    setIsGenerating(true);
-    setLabelError(null);
+    setIsCreating(true);
     setError(null);
     setCopied(false);
 
     try {
       const response = await fetch("/api/admin/api-keys", {
-        body: JSON.stringify({ name: trimmed }),
+        body: JSON.stringify({
+          expiresInDays: expiry === "never" ? null : Number(expiry),
+          name,
+          scope,
+        }),
         headers: { "content-type": "application/json" },
         method: "POST",
       });
       const payload = (await response.json().catch(() => null)) as {
-        created?: CreatedKey;
         error?: string;
+        key?: string;
+        summary?: ApiKeySummary;
       } | null;
 
-      if (!response.ok || !payload?.created?.key) {
+      if (!response.ok || !payload?.key || !payload.summary) {
         setError(payload?.error ?? GENERIC_ERROR_MESSAGE);
         return;
       }
 
-      // Shown once. A failed reload must not hide it.
-      setRevealed(payload.created);
-      setLabel("");
+      const created = payload.summary;
 
-      try {
-        await reloadKeys();
-      } catch {
-        setError(
-          "The key was created, but the list could not be reloaded. Copy the key above before you leave this page.",
-        );
-      }
+      setNewKey({ key: payload.key, name: created.name });
+      setName("");
+      // Shown at once, in case reading the list again fails.
+      setKeys((current) => (current ? [created, ...current] : current));
+      setRevision((value) => value + 1);
     } catch {
       setError(GENERIC_ERROR_MESSAGE);
     } finally {
-      setIsGenerating(false);
+      setIsCreating(false);
     }
   }
 
-  async function copySecret() {
-    if (!revealed) {
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(revealed.key);
-      setCopied(true);
-    } catch {
-      secretInput.current?.select();
-      setCopied(false);
-      setError("Select the key and copy it. The browser blocked the copy.");
-    }
-  }
-
-  async function confirmRevoke() {
-    if (!pendingRevoke || isRevoking) {
-      return;
-    }
-
-    setIsRevoking(true);
+  async function revokeKey(key: ApiKeySummary) {
+    setPendingId(key.id);
     setError(null);
 
     try {
       const response = await fetch(
-        `/api/admin/api-keys/${encodeURIComponent(pendingRevoke.id)}/revoke`,
-        { method: "POST" },
+        `/api/admin/api-keys/${encodeURIComponent(key.id)}`,
+        { method: "DELETE" },
       );
       const payload = (await response.json().catch(() => null)) as {
         error?: string;
+        key?: ApiKeySummary;
       } | null;
 
       if (!response.ok) {
@@ -180,211 +164,266 @@ export function ApiKeysPanel({
         return;
       }
 
-      setPendingRevoke(null);
-      await reloadKeys();
+      const revoked = payload?.key;
+
+      setRevokingId(null);
+
+      // Shown as revoked at once, in case reading the list again fails.
+      if (revoked) {
+        setKeys((current) =>
+          current
+            ? current.map((listed) =>
+                listed.id === revoked.id ? revoked : listed,
+              )
+            : current,
+        );
+      }
+
+      setRevision((value) => value + 1);
     } catch {
       setError(GENERIC_ERROR_MESSAGE);
     } finally {
-      setIsRevoking(false);
+      setPendingId(null);
     }
   }
 
+  async function copyKey() {
+    if (!newKey) {
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(newKey.key);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  const trimmedName = name.trim();
+
   return (
-    <section className="panel scroll-mt-6 p-6 sm:p-8" id="api-keys">
-      <div className="space-y-8">
-        <div className="space-y-2">
-          <p className="section-eyebrow">Administrator</p>
-          <h2 className="text-2xl font-extrabold tracking-[-0.03em] text-(--fg)">
-            API keys
-          </h2>
-          <p className="max-w-2xl text-sm leading-6 text-(--secondary)">
-            A key lets another system create and send signing requests. It is
-            shown once, when you generate it. Requests sent with it are made as
-            the administrator who generated it. Only administrators can create
-            or revoke a key.
-          </p>
-          <Link
-            className="inline-flex text-sm font-semibold text-(--accent-ink) underline decoration-[rgb(var(--accent-rgb)/0.35)] underline-offset-4"
-            href="/settings#organization"
+    <div className="space-y-5 border-t border-(--border) pt-8">
+      <div className="space-y-2">
+        <h3 className="text-lg font-extrabold tracking-[-0.02em] text-(--fg)">
+          API keys
+        </h3>
+        <p className="max-w-2xl text-sm leading-6 text-(--secondary)">
+          Let another app create and send envelopes through the{" "}
+          <a
+            className="font-semibold text-(--accent) underline-offset-4 hover:underline"
+            href={API_DOCS_URL}
+            rel="noreferrer"
+            target="_blank"
           >
-            Back to organization settings
-          </Link>
+            SignuDoc API
+          </a>
+          . A key acts as the administrator who made it: what it sends shows in
+          their documents. Keys skip two-step sign-in, so keep them in the
+          app&apos;s secret settings, never in a browser, and revoke one as soon
+          as it may have leaked.
+        </p>
+      </div>
+
+      <div className="grid max-w-xl gap-4 sm:grid-cols-3">
+        <label className="grid gap-1.5 sm:col-span-3">
+          <span className="text-[0.8125rem] font-semibold text-(--secondary)">
+            Name
+          </span>
+          <input
+            autoComplete="off"
+            className="field-input"
+            disabled={isCreating}
+            maxLength={80}
+            name="api-key-name"
+            onChange={(event) => setName(event.target.value)}
+            placeholder="For example: Billing app"
+            value={name}
+          />
+        </label>
+        <label className="grid gap-1.5">
+          <span className="text-[0.8125rem] font-semibold text-(--secondary)">
+            Access
+          </span>
+          <select
+            className="field-input"
+            disabled={isCreating}
+            name="api-key-scope"
+            onChange={(event) =>
+              setScope(event.target.value === "read" ? "read" : "write")
+            }
+            value={scope}
+          >
+            <option value="write">Read and write</option>
+            <option value="read">Read only</option>
+          </select>
+        </label>
+        <label className="grid gap-1.5">
+          <span className="text-[0.8125rem] font-semibold text-(--secondary)">
+            Expires
+          </span>
+          <select
+            className="field-input"
+            disabled={isCreating}
+            name="api-key-expiry"
+            onChange={(event) => setExpiry(event.target.value)}
+            value={expiry}
+          >
+            <option value="30">In 30 days</option>
+            <option value="90">In 90 days</option>
+            <option value="365">In a year</option>
+            <option value="never">Never</option>
+          </select>
+        </label>
+        <div className="flex items-end">
+          <button
+            className="btn-quiet min-h-12 w-full px-5 text-sm"
+            disabled={isCreating || newKey !== null || trimmedName.length === 0}
+            onClick={() => void createKey()}
+            type="button"
+          >
+            {isCreating ? "Creating..." : "Create key"}
+          </button>
         </div>
+      </div>
 
-        {error ? (
-          <p className="notice notice-danger" role="alert">
-            {error}
+      {newKey ? (
+        <div
+          className="well grid max-w-2xl gap-3 p-4"
+          data-testid="new-api-key"
+          role="status"
+        >
+          <p className="text-sm font-semibold text-(--fg)">
+            Copy the key for {newKey.name} now. It is not shown again.
           </p>
-        ) : null}
-
-        <form className="space-y-4" noValidate onSubmit={handleGenerate}>
-          <div className="max-w-md">
-            <FieldShell
-              disabled={isGenerating}
-              error={labelError ?? undefined}
-              helper="Optional. Shown in the list so you can tell keys apart."
-              ignorePasswordManagers
-              label="Label"
-              maxLength={LABEL_MAX_LENGTH}
-              name="api-key-label"
-              onChange={(event) => {
-                setLabel(event.target.value);
-                setLabelError(null);
-              }}
-              placeholder="Contract system"
-              readOnly={false}
-              value={label}
-            />
-          </div>
-          <ShellButton className="w-fit" loading={isGenerating} type="submit">
-            {isGenerating ? "Generating..." : "Generate API key"}
-          </ShellButton>
-        </form>
-
-        {revealed ? (
-          <div className="space-y-3 rounded-2xl border border-(--danger) bg-(--danger-soft) p-4">
-            <p className="text-sm font-bold text-(--fg)" role="alert">
-              Copy this key now. It will not be shown again.
-            </p>
-            <p className="text-sm leading-6 text-(--secondary)">
-              SignuDoc stores only a hash of the key. If you lose it, revoke it
-              and generate a new one.
-            </p>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <input
-                aria-label="New API key"
-                className="field-input min-w-0 flex-1 font-mono text-sm"
-                readOnly
-                ref={secretInput}
-                spellCheck={false}
-                value={revealed.key}
-              />
-              <button
-                className="btn-quiet shrink-0"
-                onClick={() => void copySecret()}
-                type="button"
-              >
-                {copied ? "Copied" : "Copy"}
-              </button>
-            </div>
+          <code className="block overflow-x-auto rounded-lg border border-(--border) bg-(--paper) px-3 py-2 font-mono text-sm break-all text-(--fg)">
+            {newKey.key}
+          </code>
+          <div className="flex flex-wrap gap-2">
             <button
               className="btn-quiet"
-              onClick={() => {
-                setRevealed(null);
-                setCopied(false);
-              }}
+              onClick={() => void copyKey()}
               type="button"
             >
-              I have saved this key
+              {copied ? "Copied" : "Copy"}
+            </button>
+            <button
+              className="btn-quiet"
+              onClick={() => setNewKey(null)}
+              type="button"
+            >
+              Done
             </button>
           </div>
-        ) : null}
+        </div>
+      ) : null}
 
-        <div className="space-y-3 border-t border-(--border) pt-8">
-          <h3 className="text-lg font-extrabold tracking-[-0.02em] text-(--fg)">
-            Keys
-          </h3>
-          {keys === null && !error ? (
-            <p className="text-sm text-(--secondary)">Loading API keys...</p>
-          ) : null}
-          {keys && keys.length === 0 ? (
-            <p className="text-sm text-(--secondary)">No API keys yet.</p>
-          ) : null}
-          {keys && keys.length > 0 ? (
-            <ul aria-label="API keys" className="space-y-3">
-              {keys.map((apiKey) => {
-                const revoked = apiKey.revokedAt !== null;
-                const hint = keyHint(apiKey.keyPrefix, apiKey.keyLast4);
+      {error ? (
+        <p className="notice notice-danger max-w-2xl" role="alert">
+          {error}
+        </p>
+      ) : null}
 
-                return (
-                  <li
-                    className="well flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between"
-                    key={apiKey.id}
-                  >
-                    <div className="min-w-0 space-y-1.5">
-                      <p className="truncate text-[0.9375rem] font-bold text-(--fg)">
-                        {apiKey.name}
-                      </p>
-                      <p className="truncate font-mono text-sm text-(--secondary)">
-                        {hint}
-                      </p>
-                      <p className="text-xs leading-5 text-(--tertiary)">
-                        Created {formatWhen(apiKey.createdAt)}
-                        {" · "}
-                        {apiKey.lastUsedAt === null
-                          ? "Not used yet"
-                          : `Last used ${formatWhen(apiKey.lastUsedAt)}`}
-                      </p>
-                      <p className="truncate text-xs text-(--tertiary)">
-                        Acts as {apiKey.ownerName} ({apiKey.ownerEmail})
-                      </p>
-                    </div>
-                    {revoked ? (
-                      <span className="pill pill-neutral shrink-0">
-                        Revoked
-                      </span>
+      {listError ? (
+        <div
+          className="notice notice-danger flex max-w-2xl flex-wrap items-center justify-between gap-2"
+          role="alert"
+        >
+          <span>
+            {keys === null
+              ? `The keys could not be loaded. ${listError}`
+              : `The list may be out of date. ${listError}`}
+          </span>
+          <button
+            className="btn-quiet"
+            onClick={() => setRevision((value) => value + 1)}
+            type="button"
+          >
+            Try again
+          </button>
+        </div>
+      ) : null}
+
+      {keys === null ? null : keys.length === 0 ? (
+        <p className="text-sm text-(--secondary)">No keys yet.</p>
+      ) : (
+        <ul aria-label="API keys" className="grid max-w-2xl gap-3">
+          {keys.map((key) => {
+            const state = keyState(key, now);
+            const lastUsed = formatDate(key.lastUsedAt);
+            const expires = formatDate(key.expiresAt);
+
+            return (
+              <li className="well grid gap-2 p-4" key={key.id}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-[0.9375rem] font-bold text-(--fg)">
+                    {key.name}
+                  </p>
+                  <span className={`pill ${state.tone}`}>{state.label}</span>
+                  <span className="pill pill-neutral">
+                    {key.scope === "write" ? "Read and write" : "Read only"}
+                  </span>
+                </div>
+                <p className="font-mono text-sm text-(--secondary)">
+                  {key.prefix}…
+                </p>
+                <p className="text-sm text-(--secondary)">
+                  Made by {key.ownerName} on {formatDate(key.createdAt)}.{" "}
+                  {lastUsed ? `Last used ${lastUsed}.` : "Not used yet."}
+                  {key.revokedAt === null && expires
+                    ? ` Expires ${expires}.`
+                    : ""}
+                </p>
+                {state.label === "Stopped" ? (
+                  <p className="text-sm text-(--secondary)">
+                    {key.ownerName} is closing their account, so apps using this
+                    key are turned away. It is deleted with the account.
+                  </p>
+                ) : null}
+                {state.revocable ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {revokingId === key.id ? (
+                      <>
+                        <span className="text-sm text-(--secondary)">
+                          {state.label === "Stopped"
+                            ? "Revoke this key? It can never be used again."
+                            : "Revoke this key? Apps using it stop working at once."}
+                        </span>
+                        <button
+                          className="btn-quiet btn-quiet-danger"
+                          disabled={pendingId !== null}
+                          onClick={() => void revokeKey(key)}
+                          type="button"
+                        >
+                          {pendingId === key.id ? "Revoking..." : "Revoke"}
+                        </button>
+                        <button
+                          className="btn-quiet"
+                          disabled={pendingId !== null}
+                          onClick={() => setRevokingId(null)}
+                          type="button"
+                        >
+                          Cancel
+                        </button>
+                      </>
                     ) : (
                       <button
-                        aria-label={`Revoke ${apiKey.name}`}
-                        className="btn-quiet btn-quiet-danger shrink-0"
-                        disabled={isRevoking}
-                        onClick={() => {
-                          setError(null);
-                          setPendingRevoke(apiKey);
-                        }}
+                        aria-label={`Revoke ${key.name}`}
+                        className="btn-quiet btn-quiet-danger"
+                        disabled={pendingId !== null}
+                        onClick={() => setRevokingId(key.id)}
                         type="button"
                       >
                         Revoke
                       </button>
                     )}
-                  </li>
-                );
-              })}
-            </ul>
-          ) : null}
-        </div>
-      </div>
-
-      {pendingRevoke ? (
-        <Dialog
-          onOpenChange={(open) => {
-            if (!open && !isRevoking) {
-              setPendingRevoke(null);
-            }
-          }}
-          open
-        >
-          <DialogContent className="max-w-md sm:p-8" showCloseButton={false}>
-            <div className="space-y-4">
-              <DialogHeader className="space-y-3">
-                <DialogTitle>Revoke this API key?</DialogTitle>
-                <DialogDescription>
-                  {pendingRevoke.name} (
-                  {keyHint(pendingRevoke.keyPrefix, pendingRevoke.keyLast4)})
-                  will stop working immediately. Anything still using it will be
-                  refused. This cannot be undone.
-                </DialogDescription>
-              </DialogHeader>
-              <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
-                <ShellButton
-                  disabled={isRevoking}
-                  onClick={() => setPendingRevoke(null)}
-                  variant="secondary"
-                >
-                  Cancel
-                </ShellButton>
-                <ShellButton
-                  loading={isRevoking}
-                  onClick={() => void confirmRevoke()}
-                  variant="danger"
-                >
-                  {isRevoking ? "Revoking..." : "Revoke key"}
-                </ShellButton>
-              </div>
-            </div>
-          </DialogContent>
-        </Dialog>
-      ) : null}
-    </section>
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
   );
 }
