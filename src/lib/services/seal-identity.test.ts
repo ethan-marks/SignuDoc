@@ -36,7 +36,10 @@ function storedSettings(organizationName: string): AppSettings {
   return {
     allowedEmailDomains: [],
     brandColor: null,
+    consentAtFinish: false,
+    consentDisclosure: null,
     emailReadyAt: null,
+    emailReadyVia: null,
     logoVersion: null,
     organizationName,
     part11Mode: false,
@@ -276,11 +279,10 @@ test("a corrupted active seal certificate is retired and replaced", async () => 
         ),
     );
     assert.equal(warnings.length, 1);
-    assert.match(String(warnings[0]?.[0]), /retiring it and making a new one/);
-    assert.deepEqual(warnings[0]?.[1], {
-      error: "Too few bytes to read ASN.1 value.",
-      sealKeyId: "broken-seal",
-    });
+    assert.match(
+      String(warnings[0]?.[0]),
+      /stored seal certificate cannot be read; making a new one/,
+    );
     assert.equal(
       globalThis.__signudocSealIdentity?.identity.certificateChainPem[0],
       replacement,

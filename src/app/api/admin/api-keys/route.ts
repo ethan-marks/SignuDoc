@@ -1,8 +1,14 @@
 import { NextResponse } from "next/server";
 
+import {
+  ApiKeyError,
+  createApiKey,
+  listApiKeys,
+  parseApiKeyExpiry,
+  parseApiKeyName,
+  parseApiKeyScope,
+} from "@/lib/api-keys";
 import { requireAdminSession } from "@/lib/auth/admin";
-import { createApiKey, listApiKeys, readApiKeyLabel } from "@/lib/api/keys";
-import { getDb, withTransaction } from "@/lib/db/connection";
 import { logRouteError } from "@/lib/security/logging";
 import {
   applyRateLimit,
@@ -13,43 +19,12 @@ import {
   getRequestPathname,
   getRequestUserAgent,
 } from "@/lib/security/request";
-import { recordSystemAuditEvent } from "@/lib/services/system-audit";
-import { isMissingSchemaError } from "@/lib/settings";
-
-// API keys for the public API. Administrators only. The key itself is
-// returned once, from POST, and is never stored.
+import { getSettings } from "@/lib/settings";
 
 const noStore = { "cache-control": "private, no-store" };
 
-const SCHEMA_MESSAGE =
-  "API keys are not available until the database migration has been applied.";
-
-function schemaOrFailure(
-  error: unknown,
-  request: Request,
-  userId: string,
-  message: string,
-) {
-  if (isMissingSchemaError(error)) {
-    return NextResponse.json(
-      { error: SCHEMA_MESSAGE },
-      { headers: noStore, status: 503 },
-    );
-  }
-
-  logRouteError(error, {
-    category: "api_key_failure",
-    ipAddress: getClientIpAddress(request.headers),
-    message,
-    path: getRequestPathname(request),
-    userId,
-  });
-
-  return NextResponse.json(
-    { error: "API keys could not be loaded." },
-    { headers: noStore, status: 500 },
-  );
-}
+// API keys for the public API. Administrators only. The key itself is in
+// the response to the request that creates it, and nowhere else, ever.
 
 export async function GET(request: Request) {
   const sessionResult = await requireAdminSession(request);
@@ -58,19 +33,7 @@ export async function GET(request: Request) {
     return sessionResult;
   }
 
-  try {
-    return NextResponse.json(
-      { keys: await listApiKeys() },
-      { headers: noStore },
-    );
-  } catch (error) {
-    return schemaOrFailure(
-      error,
-      request,
-      sessionResult.user.id,
-      "Unexpected failure while listing API keys.",
-    );
-  }
+  return NextResponse.json({ keys: await listApiKeys() }, { headers: noStore });
 }
 
 export async function POST(request: Request) {
@@ -84,7 +47,7 @@ export async function POST(request: Request) {
   const rateLimitResponse = await applyRateLimit({
     category: "api_key_create",
     key: buildRateLimitKey(["api-key-create", session.user.id]),
-    limit: 20,
+    limit: 10,
     request,
     userId: session.user.id,
     windowMs: 10 * 60 * 1000,
@@ -94,52 +57,54 @@ export async function POST(request: Request) {
     return rateLimitResponse;
   }
 
-  const label = readApiKeyLabel(await request.json().catch(() => null));
-
-  if (!label.ok) {
+  if ((await getSettings()).hosted) {
     return NextResponse.json(
-      { error: label.error },
+      { error: "API keys are for self-hosted installs." },
+      { headers: noStore, status: 400 },
+    );
+  }
+
+  const parsed: unknown = await request.json().catch(() => null);
+  const body =
+    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as { expiresInDays?: unknown; name?: unknown; scope?: unknown })
+      : {};
+  const name = parseApiKeyName(body.name);
+  const scope = parseApiKeyScope(body.scope);
+  const expiresInDays = parseApiKeyExpiry(body.expiresInDays);
+
+  if (!name || !scope || expiresInDays === undefined) {
+    return NextResponse.json(
+      {
+        error:
+          "Give the key a name of up to 80 characters, read or write access, and an expiry of 30, 90 or 365 days or none.",
+      },
       { headers: noStore, status: 400 },
     );
   }
 
   try {
-    // The key and the audit row land together. The secret is not part of
-    // the audit row: it is returned from this request and then forgotten.
-    const created = await withTransaction(async (tx) => {
-      const key = await createApiKey(session.user.id, label.name, tx);
+    const created = await createApiKey(
+      {
+        email: session.user.email,
+        ipAddress: getClientIpAddress(request.headers),
+        userAgent: getRequestUserAgent(request.headers),
+        userId: session.user.id,
+      },
+      { expiresInDays, name, scope },
+    );
 
-      await recordSystemAuditEvent(
-        {
-          actorEmail: session.user.email,
-          actorUserId: session.user.id,
-          event: "api_key_created",
-          ipAddress: getClientIpAddress(request.headers),
-          metadata: {
-            keyId: key.id,
-            keyLast4: key.keyLast4,
-            keyPrefix: key.keyPrefix,
-            name: key.name,
-          },
-          userAgent: getRequestUserAgent(request.headers),
-        },
-        tx,
-      );
-
-      return key;
-    }, getDb());
-
-    return NextResponse.json({ created }, { headers: noStore, status: 201 });
+    return NextResponse.json(created, { headers: noStore, status: 201 });
   } catch (error) {
-    if (isMissingSchemaError(error)) {
+    if (error instanceof ApiKeyError) {
       return NextResponse.json(
-        { error: SCHEMA_MESSAGE },
-        { headers: noStore, status: 503 },
+        { error: error.message },
+        { headers: noStore, status: error.statusCode },
       );
     }
 
     logRouteError(error, {
-      category: "api_key_failure",
+      category: "api_key_create_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while creating an API key.",
       path: getRequestPathname(request),
@@ -147,7 +112,7 @@ export async function POST(request: Request) {
     });
 
     return NextResponse.json(
-      { error: "The API key could not be created." },
+      { error: "The key could not be created." },
       { headers: noStore, status: 500 },
     );
   }

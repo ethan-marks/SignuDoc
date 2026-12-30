@@ -192,9 +192,10 @@ before(async () => {
 
   auth = createAppAuth({ database, env, includeNextCookies: false });
 
-  const adminRoute = await import("../../app/api/admin/api-keys/route.ts");
+  const adminRoute =
+    await import("../../app/api/admin/legacy-api-keys/route.ts");
   const revokeRoute =
-    await import("../../app/api/admin/api-keys/[id]/revoke/route.ts");
+    await import("../../app/api/admin/legacy-api-keys/[id]/revoke/route.ts");
   const webhooksRoute = await import("../../app/api/v1/webhooks/route.ts");
 
   createKey = adminRoute.POST;
@@ -225,7 +226,9 @@ test("an administrator's key authenticates an API call until it is revoked", asy
   const admin = await createVerifiedUser("admin");
   const cookies = await signIn(admin.email);
   const createdResponse = await createKey(
-    request("/api/admin/api-keys", cookies, "POST", { name: " Contracts " }),
+    request("/api/admin/legacy-api-keys", cookies, "POST", {
+      name: " Contracts ",
+    }),
   );
   const created = (await createdResponse.json()) as CreatedPayload;
 
@@ -280,7 +283,7 @@ test("an administrator's key authenticates an API call until it is revoked", asy
 
   const revokeResponse = await revokeKey(
     request(
-      `/api/admin/api-keys/${created.created?.id ?? ""}/revoke`,
+      `/api/admin/legacy-api-keys/${created.created?.id ?? ""}/revoke`,
       cookies,
       "POST",
     ),
@@ -321,7 +324,9 @@ test("a member cannot list, create or revoke API keys", async () => {
   const adminCookies = await signIn(admin.email);
   const memberCookies = await signIn(member.email);
   const createdResponse = await createKey(
-    request("/api/admin/api-keys", adminCookies, "POST", { name: "Kept" }),
+    request("/api/admin/legacy-api-keys", adminCookies, "POST", {
+      name: "Kept",
+    }),
   );
   const created = (await createdResponse.json()) as CreatedPayload;
 
@@ -330,12 +335,20 @@ test("a member cannot list, create or revoke API keys", async () => {
   const secret = created.created?.key ?? "";
   const keyId = created.created?.id ?? "";
 
-  const listed = await listKeys(request("/api/admin/api-keys", memberCookies));
+  const listed = await listKeys(
+    request("/api/admin/legacy-api-keys", memberCookies),
+  );
   const createdByMember = await createKey(
-    request("/api/admin/api-keys", memberCookies, "POST", { name: "Nope" }),
+    request("/api/admin/legacy-api-keys", memberCookies, "POST", {
+      name: "Nope",
+    }),
   );
   const revokedByMember = await revokeKey(
-    request(`/api/admin/api-keys/${keyId}/revoke`, memberCookies, "POST"),
+    request(
+      `/api/admin/legacy-api-keys/${keyId}/revoke`,
+      memberCookies,
+      "POST",
+    ),
     { params: Promise.resolve({ id: keyId }) },
   );
 
@@ -352,7 +365,7 @@ test("a member cannot list, create or revoke API keys", async () => {
   assert.equal(stillWorks.status, 200, await stillWorks.clone().text());
 
   const anonymous = await createKey(
-    request("/api/admin/api-keys", new Map(), "POST", { name: "Nope" }),
+    request("/api/admin/legacy-api-keys", new Map(), "POST", { name: "Nope" }),
   );
 
   assert.equal(anonymous.status, 401);

@@ -27,6 +27,7 @@ export function PdfPageCanvas({
   pageNumber,
 }: PdfPageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const renderedPage = useRef<number | null>(null);
   const [documentProxy, setDocumentProxy] = useState<PdfDocumentProxy | null>(
     null,
   );
@@ -96,6 +97,7 @@ export function PdfPageCanvas({
     let loadingTask: ReturnType<PdfJsModule["getDocument"]> | null = null;
 
     async function loadDocument() {
+      renderedPage.current = null;
       setRenderState("loading");
       setDocumentProxy(null);
 
@@ -151,7 +153,13 @@ export function PdfPageCanvas({
     let renderTask: PdfRenderTask | null = null;
 
     async function renderPage() {
-      setRenderState("loading");
+      // A resize redraws the same page. Reporting loading would unmount
+      // the signing fields and discard the active editor's focus.
+      const redraw = renderedPage.current === pageNumber;
+      if (!redraw) {
+        renderedPage.current = null;
+        setRenderState("loading");
+      }
 
       try {
         const page = await documentProxy.getPage(pageNumber);
@@ -176,18 +184,15 @@ export function PdfPageCanvas({
           return;
         }
 
-        const context = canvas.getContext("2d");
+        // Resizing a canvas clears it. Keep the last frame until PDF.js finishes.
+        const target = redraw ? document.createElement("canvas") : canvas;
+        target.width = Math.floor(viewport.width * outputScale);
+        target.height = Math.floor(viewport.height * outputScale);
+        const context = target.getContext("2d");
 
         if (!context) {
           throw new Error("Unable to render PDF canvas context.");
         }
-
-        canvas.width = Math.floor(viewport.width * outputScale);
-        canvas.height = Math.floor(viewport.height * outputScale);
-        canvas.style.width = `${viewport.width}px`;
-        canvas.style.height = `${viewport.height}px`;
-        context.setTransform(1, 0, 0, 1, 0, 0);
-        context.clearRect(0, 0, canvas.width, canvas.height);
 
         renderTask = page.render({
           canvasContext: context,
@@ -204,6 +209,18 @@ export function PdfPageCanvas({
           return;
         }
 
+        if (redraw) {
+          const visible = canvas.getContext("2d");
+          if (!visible) {
+            throw new Error("Unable to render PDF canvas context.");
+          }
+          canvas.width = target.width;
+          canvas.height = target.height;
+          visible.drawImage(target, 0, 0);
+        }
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+        renderedPage.current = pageNumber;
         setRenderState("ready");
       } catch (error) {
         if (

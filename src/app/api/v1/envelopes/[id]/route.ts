@@ -1,28 +1,18 @@
-import { getApiEnvelopeView } from "@/lib/api/envelope-view";
+import { usesLegacyApiKey } from "@/lib/api/legacy-key";
+import { GET as legacyGET } from "@/lib/api/legacy-envelope";
 import {
-  apiError,
-  apiJson,
-  handleApiError,
-  requireApiPrincipal,
-} from "@/lib/api/route";
+  DELETE as upstreamDELETE,
+  GET as upstreamGET,
+} from "@/lib/api/upstream-envelope-route";
 
 type Context = { params: Promise<{ id: string }> };
 
 export async function GET(request: Request, context: Context) {
-  const principal = await requireApiPrincipal(request);
+  return usesLegacyApiKey(request)
+    ? legacyGET(request, context)
+    : upstreamGET(request, context);
+}
 
-  if (principal instanceof Response) {
-    return principal;
-  }
-
-  try {
-    const { id } = await context.params;
-    const envelope = await getApiEnvelopeView(principal.user.id, id);
-
-    return envelope
-      ? apiJson(envelope)
-      : apiError(404, "not_found", "Envelope not found.");
-  } catch (error) {
-    return handleApiError(error, request, principal);
-  }
+export async function DELETE(request: Request, context: Context) {
+  return upstreamDELETE(request, context);
 }

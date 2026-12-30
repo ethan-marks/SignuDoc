@@ -149,6 +149,19 @@ jobs:
             done < <(git log --max-count=200 --format=%B HEAD |
               sed -n 's/^SignuDoc-Commit: \([0-9a-f]\{40\}\)[[:space:]]*$/\1/p')
           fi
+          # A recorded base survives a squash merge, which would otherwise
+          # leave this copy looking as if it still started from the older
+          # SignuDoc commit both histories share.
+          if [ -z "${BASED_ON:-}" ] && [ -f .signudoc-upstream ]; then
+            recorded_tag=$(sed -n 's/^version:[[:space:]]*\(v[0-9][0-9A-Za-z.+-]*\)[[:space:]]*$/\1/p' .signudoc-upstream | head -n 1)
+            recorded_commit=$(sed -n 's/^commit:[[:space:]]*\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' .signudoc-upstream | head -n 1)
+            if [ -n "$recorded_commit" ] && git cat-file -e "$recorded_commit^{commit}" 2> /dev/null; then
+              candidates+=("$recorded_commit")
+            elif [ -n "$recorded_tag" ]; then
+              recorded_from_tag=$(git rev-parse -q --verify "refs/signudoc/tags/$recorded_tag^{commit}" || true)
+              if [ -n "$recorded_from_tag" ]; then candidates+=("$recorded_from_tag"); fi
+            fi
+          fi
           if [ -z "${BASED_ON:-}" ] && shared=$(git merge-base HEAD "$target" 2> /dev/null); then
             candidates+=("$shared")
           fi
